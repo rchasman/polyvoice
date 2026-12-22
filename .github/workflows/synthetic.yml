@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 6
       - run: |
           lscpu | grep 'Model name'
           rustc -V
@@ -42,7 +42,7 @@ jobs:
             popd
             touch polyvoice-kernels/src/lib.rs
             echo PACKED-$mode
-            cargo test --release --locked -p polyvoice-kernels synthetic_conv_timing -- --nocapture
+            POLYVOICE_I8_CONV=1 cargo test --release --locked -p polyvoice-kernels synthetic_conv_timing -- --nocapture
           done
       - run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
