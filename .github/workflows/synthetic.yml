@@ -6,24 +6,49 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 4
       - run: |
           lscpu | grep 'Model name'
+          rustc -V
+          grep -ow avx512_vnni /proc/cpuinfo | head -1 || true
+          export POLYVOICE_CONV_THREADS=1
+          cargo clippy --locked -p polyvoice-kernels --all-targets -- -D warnings
+          cargo test --locked -p polyvoice-kernels
+          mkdir /tmp/base
+          git archive HEAD~3 | tar -x -C /tmp/base
+          cat synthetic.rs >> /tmp/base/polyvoice-kernels/src/lib.rs
+          cat synthetic.rs >> polyvoice-kernels/src/lib.rs
+          export CARGO_TARGET_DIR=$PWD/target
+          cd /tmp/base
+          echo BASE
+          cargo test --release --locked -p polyvoice-kernels synthetic_conv_timing -- --nocapture
+          POLYVOICE_I8_CONV=1 cargo test --release --locked -p polyvoice-kernels synthetic_conv_timing -- --nocapture
+          cd -
+          touch polyvoice-kernels/src/lib.rs
+          echo PACKED
+          cargo test --release --locked -p polyvoice-kernels synthetic_conv_timing -- --nocapture
+      - if: matrix.os == 'ubuntu-24.04'
+        run: |
           archive=sde-external-9.58.0-2025-06-16
           curl -fsSL "https://github.com/ispc/ispc.dependencies/releases/download/$archive/$archive-lin.tar.xz" -o /tmp/sde.tar.xz
           echo 'f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0  /tmp/sde.tar.xz' | sha256sum -c -
           mkdir /tmp/sde
           tar xf /tmp/sde.tar.xz --strip-components=1 -C /tmp/sde
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='/tmp/sde/sde64 -icl --'
-          git diff HEAD^ HEAD -- polyvoice-kernels | git apply -R
-          if cargo test --locked -p polyvoice-kernels --lib -- avx512_stores relu_quantize_rounds > /tmp/red.log 2>&1; then exit 1; fi
-          cat /tmp/red.log
-          grep '2 failed;' /tmp/red.log
-          git diff HEAD^ HEAD -- polyvoice-kernels | git apply
-          cargo test --locked -p polyvoice-kernels --lib -- avx512_stores relu_quantize_rounds
-          cargo clippy --locked -p polyvoice-kernels --all-targets -- -D warnings
+          cargo test --release --locked -p polyvoice-kernels --lib -- conv_x86::tests
+          mkdir /tmp/old
+          git archive HEAD~2 | tar -x -C /tmp/old
+          cd /tmp/old
+          sed -i 's/let bias = \[below, -below/let bias = [f32::NAN, -below/' polyvoice-kernels/src/conv_i8/dispatch.rs
+          if cargo test --locked -p polyvoice-kernels --lib -- avx512_stores > /tmp/nan.log 2>&1; then exit 1; fi
+          cat /tmp/nan.log
+          grep 'v=NaN' /tmp/nan.log

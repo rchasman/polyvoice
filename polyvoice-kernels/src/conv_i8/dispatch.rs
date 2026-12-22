@@ -67,38 +67,6 @@ fn sdot_signed_ones() {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 #[test]
-fn avx512_stores_match_scalar_quantization() {
-    if !has_avx512_vnni() {
-        return;
-    }
-    let below = 0.5_f32.next_down();
-    let bias = [below, -below, 0.5, -0.5, 1.5, -1.5, f32::MAX, f32::MIN,
-        f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    let n = bias.len();
-    let mut conv = Conv2d::quantized(n, 1, 1, 1, vec![0; n], vec![1.0; n], bias.to_vec())
-        .with_input_quant(1.0, 0);
-    for zp in [0, -128, 127] {
-        conv.out_q = Some((1.0, zp));
-        let mut q = vec![0i8; n * 16];
-        let mut y = vec![0.0; n * 16];
-        let dest = I8Dest { p: q.as_mut_ptr() as usize, scale: 1.0, zp: f32::from(zp) };
-        for (o, &v) in bias.iter().enumerate() {
-            for d in [Some(dest), None] {
-                unsafe {
-                    let acc = std::arch::x86_64::_mm512_setzero_si512();
-                    store16_out(&conv, &mut y, 0, 1, 16, 0, 0, o, acc, false, d);
-                }
-            }
-            let want = (v.round() + f32::from(zp)).clamp(-128.0, 127.0) as i8;
-            assert_eq!(q[o * 16], want, "v={v} zp={zp}");
-            let expected = requant_f32(v, 1.0, zp);
-            assert_eq!(y[o * 16].to_bits(), expected.to_bits(), "v={v} zp={zp}");
-        }
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-#[test]
 fn vnni_dot_matches_scalar() {
     if !has_avx512_vnni() {
         return;
@@ -293,10 +261,8 @@ pub(crate) fn i8_conv_on() -> bool {
             if std::env::var_os("POLYVOICE_I8_CONV").is_some() {
                 return true;
             }
-            // x86_64: exact only with AVX-512 VNNI (VPDPBUSD); VPMADDUBSW
-            // kernels saturate on full-range i8, so scalar stays the default.
             #[cfg(target_arch = "x86_64")]
-            if has_avx512_vnni() {
+            if has_avx512_vnni() || crate::conv_x86::has_avx2() {
                 return true;
             }
             cfg!(all(
@@ -316,8 +282,8 @@ pub fn try_conv(conv: &Conv2d, x: &Tensor, y: &mut Tensor, relu: bool) -> bool {
         return false;
     }
     // Apple with Accelerate: BNNS Winograd is faster; keep integer GEMM opt-in.
-    // Linux aarch64 (SDOT) and x86_64 with AVX-512 VNNI: no BNNS — the
-    // exact integer GEMM is the faster default. POLYVOICE_NO_I8_CONV=1
+    // Linux aarch64 (SDOT) and x86_64 (AVX2/FMA or AVX-512 VNNI) default
+    // to exact integer GEMM. POLYVOICE_NO_I8_CONV=1
     // forces the float path; POLYVOICE_I8_CONV=1 forces integer everywhere.
     if !i8_conv_on() {
         return false;
@@ -447,6 +413,20 @@ fn run_from_xq(
     let k_raw = conv.ic.saturating_mul(conv.k).saturating_mul(conv.k);
     if k_raw == 0 || conv.k_pad < k_raw {
         return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(packed) = &conv.x86 {
+        use crate::conv_x86::Dest;
+        let dest = match i8d {
+            Some(d) => Dest::I8 { p: d.p as *mut i8, scale: d.scale, zp: d.zp as i32 },
+            None => {
+                let (oh, ow) = conv.out_hw_dims(ih, iw);
+                assert!(y.data.len() >= n * conv.oc * oh * ow);
+                Dest::F32(y.data.as_mut_ptr())
+            }
+        };
+        unsafe { crate::conv_x86::run(conv, packed, n, ih, iw, xq, dest, relu, intra_threads()) };
+        return true;
     }
     let kn_len = conv.k_pad.saturating_mul(PN);
     PANEL_KN.with(|knc| {
