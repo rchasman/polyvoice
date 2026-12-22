@@ -168,7 +168,7 @@ pub(crate) unsafe fn run(
     let step = (w + 2 * conv.pad).div_ceil(conv.stride).max(LANES + 2);
     let shape = Shape { h, w, oh, ow, step };
     let macs = conv.oc * conv.ic * conv.k * conv.k * oh * ow;
-    let jobs = if macs >= MIN_POOL_MACS {
+    let jobs = if threads > 1 && macs >= MIN_POOL_MACS {
         threads
             .min(oh)
             .min(std::thread::available_parallelism().map_or(1, usize::from))
