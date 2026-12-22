@@ -372,6 +372,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relu_quantize_rounds_and_saturates_like_the_tail() {
+        let mut a = Tensor::zeros(1, 1, 1, 20);
+        a.data
+            .copy_from_slice(&[0.5_f32.next_down(), 0.5, f32::MAX, f32::INFINITY].repeat(5));
+        let mut dst = [0; 20];
+        relu_quantize_inplace(&mut a, 1.0, -7, &mut dst);
+        assert_eq!(dst.as_slice(), [-7, -6, 127, 127].repeat(5));
+    }
+
+    #[test]
     fn relu_quantize_matches_two_step() {
         let mut a = Tensor::zeros(1, 3, 5, 7);
         for i in 0..a.data.len() {

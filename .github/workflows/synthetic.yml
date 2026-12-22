@@ -1,0 +1,17 @@
+name: Synthetic x86 kernel checks
+on:
+  push:
+    branches: [verify/synthetic-x86]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep -E 'Model name|Flags'
+          grep -qw avx512_vnni /proc/cpuinfo
+          cargo test --locked -p polyvoice-kernels --lib
